@@ -1260,7 +1260,7 @@ const imageVariantSupport = (() => {
 
   function localProductImage(value) {
     if (typeof value !== 'string' || !value.trim()) return null;
-    const mediaOrigin = process.env.PRODUCT_MEDIA_ORIGIN || 'https://api.thedesignhive.tech';
+    const mediaOrigin = process.env.PRODUCT_MEDIA_ORIGIN || 'http://api.thedesignhive.tech';
     try {
       const url = new URL(value, mediaOrigin);
       const localHosts = [new URL(mediaOrigin).hostname, 'localhost', '127.0.0.1', '[::1]'];
@@ -2162,7 +2162,7 @@ function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp,
   const { v4: uuidv4 } = require("uuid");
   const catalogDirectory = path.resolve(uploadDirectory, "catalog");
   const privatePhotoDirectory = path.resolve(env.CUSTOMER_PHOTO_DIR || path.resolve(uploadDirectory, "..", ".customer-photos"));
-  const apiOrigin = new URL(env.PUBLIC_API_ORIGIN || "https://api.thedesignhive.tech/").origin;
+  const apiOrigin = new URL(env.PUBLIC_API_ORIGIN || "http://api.thedesignhive.tech/").origin;
   const publicDirectory = path.resolve(uploadDirectory);
   const isWithin = (root, candidate) => {
     const relative = path.relative(root, candidate);
@@ -5671,7 +5671,7 @@ function registerTests() {
         assert.equal(response.status, 200);
         const { imageUrl } = response.json();
         const url = new URL(imageUrl);
-        assert.equal(url.origin, "https://api.thedesignhive.tech");
+        assert.equal(url.origin, "http://api.thedesignhive.tech");
         assert.match(url.pathname, /^\/api\/customer-photos\/[\da-f-]+\.png$/i);
         if (i === 0) assert.deepEqual((await request(url.pathname + url.search)).bytes, image);
       }

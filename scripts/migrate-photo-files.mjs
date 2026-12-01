@@ -17,7 +17,7 @@ const root = path.resolve("uploads");
 const catalog = path.join(root, "catalog");
 const privateDirectory = path.resolve(process.env.CUSTOMER_PHOTO_DIR || ".customer-photos");
 const archive = path.resolve(process.env.PHOTO_LEGACY_ARCHIVE_DIR || ".legacy-photo-archive");
-const apiOrigin = new URL(process.env.PUBLIC_API_ORIGIN || "https://api.thedesignhive.tech/").origin;
+const apiOrigin = new URL(process.env.PUBLIC_API_ORIGIN || "http://api.thedesignhive.tech/").origin;
 const filenamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,195}\.(?:jpe?g|png|webp|gif|avif)$/i;
 const isInside = (parent, child) => {
   const relative = path.relative(parent, child);
