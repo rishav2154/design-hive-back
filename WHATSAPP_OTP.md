@@ -7,11 +7,7 @@ WhatsApp delivery uses Meta's official Cloud API for two independent features:
 
 The endpoint paths, JSON request fields, bcrypt-hashed `phone_otps` records, and checkout response are unchanged. Order notifications use a durable MySQL outbox, so a Meta error cannot roll back a successful order.
 
-- `whatsapp.js` is the reusable Meta Cloud API client.
-- `whatsapp-webhook.js` verifies Meta's callback challenge and authenticates incoming webhooks.
-- `otp.js` handles OTP generation, expiry, cooldown, verification, and throttling.
-- `order-notifications.js` formats and processes durable order-notification events.
-- `server.js` queues order events in the checkout transaction and starts the worker.
+- `server.js` contains the Meta Cloud API client, webhook verification, OTP handling, and the durable order-notification worker. Checkout queues order events inside its database transaction.
 - `.env.example` lists configuration without credentials.
 - `migrations/20261112_create_whatsapp_notification_outbox.sql` creates the outbox table.
 
@@ -204,13 +200,10 @@ Customer confirmation is disabled by default. To enable it, approve the five-var
 
 ## 7. Verification
 
-Automated checks do not contact Meta or MySQL and do not import/start the production server:
+The test command runs with fixtures and skips API startup, Meta, and MySQL:
 
 ```sh
 npm test
-node --check whatsapp.js
-node --check otp.js
-node --check order-notifications.js
 node --check server.js
 ```
 

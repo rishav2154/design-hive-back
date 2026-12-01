@@ -8,6 +8,10 @@ node_modules/
 
 # Runtime output
 uploads/
+.upload-staging/
+.customer-photos/
+.legacy-photo-archive/
+.product-image-variants.json*
 *.log
 
 # OS and editor files

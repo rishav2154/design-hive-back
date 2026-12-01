@@ -5,8 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test",
-    "migrate:phone-covers": "node migrate-phone-cover-catalog.js"
+    "test": "node server.js --test",
+    "migrate:phone-covers": "node server.js --migrate-phone-covers",
+    "images:generate": "node server.js --generate-product-images"
   },
   "keywords": [],
   "author": "",
