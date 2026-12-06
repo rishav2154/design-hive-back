@@ -1,0 +1,1 @@
+ALTER TABLE coupons ADD COLUMN valid_from DATE NULL;

@@ -2126,6 +2126,103 @@ function registerPhotoUpload(app, { route, authorize = [], directory, stagingDir
 }
 
 class CheckoutInputError extends Error {}
+class CouponInputError extends Error {}
+
+const couponSettingsColumns = `id, code, description, discount_type, discount_value,
+  min_order_amount, max_discount, usage_limit, used_count, is_active, show_on_checkout, created_at,
+  DATE_FORMAT(valid_from, '%Y-%m-%d') AS valid_from,
+  DATE_FORMAT(valid_until, '%Y-%m-%d') AS valid_until`;
+
+function normalizeCouponCode(code) {
+  return typeof code === "string" ? code.trim().toUpperCase() : "";
+}
+
+function readCouponNumber(value, label) {
+  if (value == null || value === "") return 0;
+  const number = typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
+  if (!Number.isFinite(number) || number < 0) throw new CouponInputError(`${label} must be a non-negative number`);
+  return number;
+}
+
+function readCouponAmount(value, label) {
+  const amount = readCouponNumber(value, label);
+  if (Number(amount.toFixed(2)) !== amount) throw new CouponInputError(`${label} can have at most two decimal places`);
+  return amount;
+}
+
+function readCouponDate(value, label) {
+  if (value == null || value === "") return null;
+  if (typeof value === "string" && /^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) {
+    const date = new Date(`${value}T00:00:00Z`);
+    if (!Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value) return value;
+  }
+  throw new CouponInputError(`${label} must be a valid date`);
+}
+
+function readCouponFlag(value, label) {
+  if (![true, false, 1, 0, "1", "0"].includes(value)) throw new CouponInputError(`Invalid ${label}`);
+  return Number(value);
+}
+
+function readCouponSettings(body, current) {
+  const input = { is_active: 1, show_on_checkout: 0, ...current, ...body };
+  const code = normalizeCouponCode(input.code);
+  if (!code) throw new CouponInputError("Coupon code is required");
+  if (input.description != null && typeof input.description !== "string") {
+    throw new CouponInputError("Description must be text");
+  }
+
+  const type = input.discount_type;
+  if (!["percentage", "fixed", "free_shipping"].includes(type)) throw new CouponInputError("Choose a valid discount type");
+  const freeShipping = type === "free_shipping";
+  const value = freeShipping ? 0 : readCouponAmount(input.discount_value, "Discount value");
+  if (!freeShipping && value === 0) throw new CouponInputError("Discount value must be greater than zero");
+  if (type === "percentage" && value > 100) throw new CouponInputError("Percentage discount cannot exceed 100%");
+
+  const usageLimit = readCouponNumber(input.usage_limit, "Redemption limit");
+  if (!Number.isInteger(usageLimit) || usageLimit > 2147483647) {
+    throw new CouponInputError("Redemption limit must be a whole number up to 2,147,483,647");
+  }
+
+  const starts = readCouponDate(input.valid_from, "Start date");
+  const ends = readCouponDate(input.valid_until, "End date");
+  if (starts && ends && starts > ends) throw new CouponInputError("End date must be on or after the start date");
+  return {
+    code,
+    description: input.description?.trim() || null,
+    discount_type: type,
+    discount_value: value,
+    min_order_amount: readCouponAmount(input.min_order_amount, "Minimum order amount") || null,
+    max_discount: freeShipping ? null : readCouponAmount(input.max_discount, "Maximum discount") || null,
+    usage_limit: usageLimit || null,
+    valid_from: starts,
+    valid_until: ends,
+    is_active: readCouponFlag(input.is_active, "coupon status"),
+    show_on_checkout: readCouponFlag(input.show_on_checkout, "checkout suggestion setting"),
+  };
+}
+
+// Coupon dates are inclusive calendar days in India, regardless of the database server's timezone.
+const couponToday = "DATE(UTC_TIMESTAMP() + INTERVAL 330 MINUTE)";
+const couponActive = `is_active = 1
+  AND (valid_from IS NULL OR DATE(valid_from) <= ${couponToday})
+  AND (valid_until IS NULL OR valid_until >= ${couponToday})`;
+const couponHasRedemptions = "(usage_limit IS NULL OR usage_limit = 0 OR COALESCE(used_count, 0) < usage_limit)";
+
+async function findAvailableCoupon(connection, code) {
+  const [[coupon]] = await connection.query(
+    `SELECT * FROM coupons WHERE UPPER(code) = ? AND ${couponActive} LIMIT 1`, [code]
+  );
+  return coupon;
+}
+
+function couponRestriction(coupon, subtotal) {
+  const limit = Number(coupon.usage_limit);
+  if (limit > 0 && Number(coupon.used_count) >= limit) return `Coupon ${coupon.code} has reached its redemption limit`;
+  const minimum = Number(coupon.min_order_amount);
+  if (subtotal !== undefined && subtotal < minimum) return `Coupon ${coupon.code} requires a minimum order of ₹${minimum}`;
+  return null;
+}
 
 function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp, orderNotifications, otpHttp, uploadDirectory = "uploads" }) {
   const express = require("express");
@@ -2732,35 +2829,19 @@ function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp,
     let discount = 0;
     const appliedCouponIds = [];
 
-
-    /* =========================
-       COUPON VALIDATION
-    ========================= */
-
     const couponCodes = [...new Set([
       ...(Array.isArray(coupons) ? coupons : []),
       coupon,
-    ]
-      .map((code) => String(code || "").trim().toUpperCase())
-      .filter(Boolean))].slice(0, 5);
+    ].map(normalizeCouponCode).filter(Boolean))].slice(0, 5);
+    // A case-insensitive database collation can resolve different spellings to the same row.
+    const seenCouponIds = new Set();
 
     for (const couponCode of couponCodes) {
-      const [[couponData]] = await connection.query(
-        `SELECT * FROM coupons
-       WHERE UPPER(code) = ?
-         AND is_active = 1
-         AND (valid_until IS NULL OR valid_until >= CURDATE())
-       LIMIT 1`,
-        [couponCode]
-      );
-
+      const couponData = await findAvailableCoupon(connection, couponCode);
       if (!couponData) throw new CheckoutInputError(`Coupon ${couponCode} is invalid or expired`);
-      if (couponData.usage_limit && Number(couponData.used_count || 0) >= Number(couponData.usage_limit)) {
-        throw new CheckoutInputError(`Coupon ${couponCode} usage limit reached`);
-      }
-      if (couponData.min_order_amount && subtotal < Number(couponData.min_order_amount)) {
-        throw new CheckoutInputError(`Coupon ${couponCode} requires a minimum order of ₹${couponData.min_order_amount}`);
-      }
+      if (seenCouponIds.has(couponData.id)) continue;
+      const restriction = couponRestriction(couponData, subtotal);
+      if (restriction) throw new CheckoutInputError(restriction);
 
       let couponDiscount = 0;
       if (couponData.discount_type === "percentage") {
@@ -2771,10 +2852,10 @@ function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp,
         shipping = 0;
       }
 
-      if (couponData.max_discount) {
-        couponDiscount = Math.min(couponDiscount, Number(couponData.max_discount));
-      }
+      const cap = Number(couponData.max_discount);
+      if (cap > 0) couponDiscount = Math.min(couponDiscount, cap);
       discount += couponDiscount;
+      seenCouponIds.add(couponData.id);
       appliedCouponIds.push(couponData.id);
     }
 
@@ -2968,13 +3049,12 @@ function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp,
       [userId]
     );
 
-    for (const couponId of appliedCouponIds) {
+    for (const couponId of [...new Set(appliedCouponIds)].sort()) {
       const [update] = await connection.query(
-        `UPDATE coupons SET used_count = COALESCE(used_count, 0) + 1 WHERE id = ?
-         AND (usage_limit IS NULL OR usage_limit = 0 OR COALESCE(used_count, 0) < usage_limit)`,
+        `UPDATE coupons SET used_count = COALESCE(used_count, 0) + 1 WHERE id = ? AND ${couponHasRedemptions}`,
         [couponId]
       );
-      if (update.affectedRows !== 1) throw new CheckoutInputError("Coupon usage limit reached");
+      if (update.affectedRows !== 1) throw new CheckoutInputError("A coupon is no longer available for redemption");
     }
 
     await orderNotifications.enqueueForOrder(connection, {
@@ -3262,102 +3342,115 @@ function createApp({ env = process.env, db, razorpay, lookupPayment, googleHttp,
   }
 
   app.locals.processPaymentEvent = processPaymentEvent;
+  function couponFailure(res, err) {
+    if (err instanceof CouponInputError) return res.status(400).json({ message: err.message });
+    if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ message: "A coupon with this code already exists" });
+    if (["ER_DATA_TOO_LONG", "ER_WARN_DATA_OUT_OF_RANGE"].includes(err.code)) {
+      return res.status(400).json({ message: "A coupon field exceeds its allowed size" });
+    }
+    console.error("Coupon request failed", err.code);
+    return res.status(500).json({ message: "Coupon request failed" });
+  }
+
+  async function validateCoupon(res, code, subtotal, missingStatus) {
+    const normalizedCode = normalizeCouponCode(code);
+    const coupon = normalizedCode && await findAvailableCoupon(db, normalizedCode);
+    if (!coupon) return res.status(missingStatus).json({ message: "Coupon is invalid or outside its active dates" });
+    const restriction = couponRestriction(coupon, subtotal);
+    if (restriction) return res.status(400).json({ message: restriction });
+    return res.json(coupon);
+  }
+
   app.get("/coupons/validate/:code", async (req, res) => {
     try {
-      const { code } = req.params;
-
-      const [[coupon]] = await db.query(
-        `
-      SELECT * FROM coupons
-      WHERE code = ?
-        AND is_active = 1
-        AND (valid_until IS NULL OR valid_until >= CURDATE())
-      `,
-        [code.toUpperCase()]
-      );
-
-      if (!coupon) {
-        return res.status(404).json({ message: "Invalid or expired coupon" });
-      }
-
-      // Usage limit check
-      if (coupon.usage_limit && (coupon.used_count || 0) >= coupon.usage_limit) {
-        return res.status(400).json({ message: "Coupon usage limit reached" });
-      }
-
-      res.json(coupon);
+      return await validateCoupon(res, req.params.code, undefined, 404);
     } catch (err) {
-      console.error('Coupon validate error:', err);
-      res.status(500).json({ message: "Server error" });
+      return couponFailure(res, err);
     }
   });
 
-  // ✅ ADMIN ROUTES (keep your existing ones)
+  app.post("/api/coupons/apply", async (req, res) => {
+    try {
+      const { code, subtotal } = req.body ?? {};
+      const amount = Number(readCouponNumber(subtotal, "Order subtotal").toFixed(2));
+      return await validateCoupon(res, code, amount, 400);
+    } catch (err) {
+      return couponFailure(res, err);
+    }
+  });
+
+  app.get("/api/coupons/suggestions", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const subtotal = Number(readCouponNumber(req.query.subtotal, "Order subtotal").toFixed(2));
+      const [rows] = await db.query(
+        `SELECT code, description, discount_type, discount_value, min_order_amount, max_discount
+         FROM coupons
+         WHERE show_on_checkout = 1 AND ${couponActive} AND ${couponHasRedemptions}
+           AND COALESCE(min_order_amount, 0) <= ?
+         ORDER BY created_at DESC, id`, [subtotal]
+      );
+      return res.json(rows);
+    } catch (err) {
+      return couponFailure(res, err);
+    }
+  });
+
   app.get("/api/admin/coupons", adminAuth, async (_, res) => {
-    const [rows] = await db.query("SELECT * FROM coupons ORDER BY created_at DESC");
-    res.json(rows);
+    try {
+      const [rows] = await db.query(`SELECT ${couponSettingsColumns} FROM coupons ORDER BY created_at DESC`);
+      return res.json(rows);
+    } catch (err) {
+      return couponFailure(res, err);
+    }
   });
 
   app.post("/api/admin/coupons", adminAuth, async (req, res) => {
-    const id = uuidv4();
-
-    await db.query(
-      `INSERT INTO coupons (
-      id, code, description, discount_type, discount_value,
-      min_order_amount, max_discount, usage_limit, valid_until, is_active
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        req.body.code,
-        req.body.description || null,
-        req.body.discount_type,
-        req.body.discount_value,
-        req.body.min_order_amount || null,
-        req.body.max_discount || null,
-        req.body.usage_limit || null,
-        req.body.valid_until || null,
-        1
-      ]
-    );
-
-    res.json({ message: "Coupon created", id });
+    try {
+      const id = uuidv4();
+      const settings = readCouponSettings(req.body);
+      await db.query("INSERT INTO coupons SET ?", [{ id, ...settings }]);
+      return res.json({ message: "Coupon created", id });
+    } catch (err) {
+      return couponFailure(res, err);
+    }
   });
 
   app.put("/api/admin/coupons/:id", adminAuth, async (req, res) => {
-    await db.query("UPDATE coupons SET ? WHERE id=?", [req.body, req.params.id]);
-    res.json({ message: "Coupon updated" });
+    try {
+      const { id } = req.params;
+      const found = await withTransaction(async (connection) => {
+        const [[current]] = await connection.query(`SELECT ${couponSettingsColumns} FROM coupons WHERE id = ? FOR UPDATE`, [id]);
+        if (!current) return false;
+        const settings = readCouponSettings(req.body, current);
+        await connection.query("UPDATE coupons SET ? WHERE id = ?", [settings, id]);
+        return true;
+      });
+      if (!found) return res.status(404).json({ message: "Coupon not found" });
+      return res.json({ message: "Coupon updated" });
+    } catch (err) {
+      return couponFailure(res, err);
+    }
   });
 
   app.patch("/api/admin/coupons/:id/toggle", adminAuth, async (req, res) => {
-    await db.query("UPDATE coupons SET is_active = !is_active WHERE id=?", [req.params.id]);
-    res.json({ message: "Toggled" });
+    try {
+      const [result] = await db.query("UPDATE coupons SET is_active = NOT COALESCE(is_active, 0) WHERE id = ?", [req.params.id]);
+      if (result.affectedRows === 0) return res.status(404).json({ message: "Coupon not found" });
+      return res.json({ message: "Toggled" });
+    } catch (err) {
+      return couponFailure(res, err);
+    }
   });
 
   app.delete("/api/admin/coupons/:id", adminAuth, async (req, res) => {
-    await db.query("DELETE FROM coupons WHERE id=?", [req.params.id]);
-    res.json({ message: "Deleted" });
-  });
-
-  /* =========================================================
-     APPLY COUPON (FRONTEND CouponInput)
-  ========================================================= */
-
-  app.post("/api/coupons/apply", async (req, res) => {
-    const { code, subtotal } = req.body;
-
-    const [rows] = await db.query(
-      "SELECT * FROM coupons WHERE code=? AND is_active=1",
-      [code]
-    );
-    if (!rows.length) return res.status(400).json({ message: "Invalid coupon" });
-
-    const coupon = rows[0];
-
-    if (coupon.min_order_amount && subtotal < coupon.min_order_amount) {
-      return res.status(400).json({ message: "Minimum order not met" });
+    try {
+      const [result] = await db.query("DELETE FROM coupons WHERE id = ?", [req.params.id]);
+      if (result.affectedRows === 0) return res.status(404).json({ message: "Coupon not found" });
+      return res.json({ message: "Deleted" });
+    } catch (err) {
+      return couponFailure(res, err);
     }
-
-    res.json(coupon);
   });
 
   /* =========================================================
@@ -5292,11 +5385,15 @@ function registerTests() {
         "20261201_payment_checkout.sql",
         "20261201_private_customer_photos.sql",
         "20261201_session_revocation.sql",
+        "20261206_add_coupon_start_date.sql",
+        "20261206_coupon_checkout_suggestions.sql",
       ]);
       assert.ok(f.writes.some((sql) => /order_id varchar\(36\) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL/.test(sql)));
       assert.ok(f.writes.some((sql) => sql.includes("ADD UNIQUE KEY uq_orders_razorpay_order")));
       assert.ok(f.writes.every((sql) => !sql.includes("ADD UNIQUE KEY uq_orders_razorpay_payment")));
       assert.ok(f.writes.every((sql) => !/^ALTER TABLE phone_brands +.*ADD COLUMN slug/.test(sql)));
+      assert.ok(f.writes.includes("ALTER TABLE coupons ADD COLUMN valid_from DATE NULL"));
+      assert.ok(f.writes.includes("ALTER TABLE coupons ADD COLUMN show_on_checkout TINYINT(1) NOT NULL DEFAULT 0"));
       f.writes.length = 0;
       await applyStartupMigrations(f.db);
       assert.ok(f.writes.every((sql) => sql.startsWith("CREATE TABLE IF NOT EXISTS designhive_schema_migrations")));
@@ -5312,7 +5409,7 @@ function registerTests() {
       f.state.failLedger = "";
       await applyStartupMigrations(f.db);
       assert.equal(f.writes.filter((sql) => sql.startsWith("ALTER TABLE products")).length, 1);
-      assert.equal(f.ledger.size, 7);
+      assert.equal(f.ledger.size, 9);
       assert.equal(f.state.released, 2);
     });
 
@@ -5728,7 +5825,15 @@ function registerTests() {
     });
 
     async function paymentFixture(t) {
-      const state = { photos: {}, orders: [], pending: {}, events: {}, stock: 20, couponUses: 0, otpUses: 0, notifications: 0, rollbacks: 0 };
+      const fixtureCoupon = { id: "fixture-coupon", code: "FIXTURE", discount_type: "fixed", discount_value: 0,
+        usage_limit: 10, used_count: 0, is_active: 1 };
+      const state = {
+        photos: {}, orders: [], pending: {}, events: {}, stock: 20, couponUses: 0, otpUses: 0, notifications: 0, rollbacks: 0,
+        coupons: { [fixtureCoupon.id]: fixtureCoupon },
+      };
+      const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+      const isCurrentCoupon = (coupon) => coupon?.is_active &&
+        (!coupon.valid_from || coupon.valid_from <= today) && (!coupon.valid_until || coupon.valid_until >= today);
       let queue = Promise.resolve();
       async function lock() {
         const previous = queue;
@@ -5750,7 +5855,35 @@ function registerTests() {
           return [{ affectedRows: 1 }];
         }
         if (sql.includes("FROM products p")) return [[{ id: "fixture-product", name: "Fixture case", stock: current.stock, price: 100, category: "frames" }]];
-        if (sql.includes("SELECT * FROM coupons")) return [[{ id: "fixture-coupon", used_count: current.couponUses, usage_limit: 10 }]];
+        if (sql.includes("FROM coupons WHERE UPPER(code)")) {
+          assert.match(sql, /valid_from IS NULL OR DATE\(valid_from\) <= DATE\(UTC_TIMESTAMP\(\) \+ INTERVAL 330 MINUTE\)/);
+          assert.match(sql, /valid_until IS NULL OR valid_until >= DATE\(UTC_TIMESTAMP\(\) \+ INTERVAL 330 MINUTE\)/);
+          const coupon = Object.values(current.coupons).find(({ code }) => code.toUpperCase() === args[0]);
+          return [[isCurrentCoupon(coupon) ? coupon : undefined]];
+        }
+        if (sql.includes("WHERE show_on_checkout = 1")) {
+          assert.match(sql, /valid_from IS NULL OR DATE\(valid_from\) <= DATE\(/);
+          assert.match(sql, /valid_until IS NULL OR valid_until >= DATE\(/);
+          assert.match(sql, /usage_limit IS NULL OR usage_limit = 0 OR COALESCE\(used_count, 0\) < usage_limit/);
+          assert.match(sql, /COALESCE\(min_order_amount, 0\) <= \?/);
+          return [Object.values(current.coupons)
+            .filter((coupon) => coupon.show_on_checkout === 1 && isCurrentCoupon(coupon) &&
+              (!coupon.usage_limit || Number(coupon.used_count ?? 0) < coupon.usage_limit) &&
+              Number(coupon.min_order_amount) <= args[0])
+            .map(({ code, description, discount_type, discount_value, min_order_amount, max_discount }) =>
+              ({ code, description, discount_type, discount_value, min_order_amount, max_discount }))];
+        }
+        if (sql.includes("FROM coupons ORDER BY")) return [Object.values(current.coupons)];
+        if (sql.includes("FROM coupons WHERE id")) return [[current.coupons[args[0]]]];
+        if (sql.startsWith("INSERT INTO coupons SET")) {
+          const coupon = args[0];
+          current.coupons[coupon.id] = { used_count: 0, ...coupon };
+          return [{ affectedRows: 1 }];
+        }
+        if (sql.startsWith("UPDATE coupons SET ?")) {
+          Object.assign(current.coupons[args[1]], args[0]);
+          return [{ affectedRows: 1 }];
+        }
         if (sql.includes("SELECT id, expires_at FROM phone_otps")) return [[current.otpUses ? undefined : { id: "otp-fixture", expires_at: new Date(Date.now() + 60_000) }]];
         if (sql.includes("FROM pending_checkouts WHERE otp_id")) return [[Object.values(current.pending).find((row) => row.otp_id === args[0])]];
         if (sql.includes("INSERT INTO pending_checkouts")) {
@@ -5782,7 +5915,16 @@ function registerTests() {
         }
         if (sql.includes("UPDATE phone_otps")) { current.otpUses += 1; return [{ affectedRows: 1 }]; }
         if (sql.includes("UPDATE products SET stock")) { current.stock -= args[0]; return [{ affectedRows: 1 }]; }
-        if (sql.includes("UPDATE coupons SET used_count")) { current.couponUses += 1; return [{ affectedRows: 1 }]; }
+        if (sql.includes("UPDATE coupons SET used_count")) {
+          assert.match(sql, /usage_limit IS NULL OR usage_limit = 0 OR COALESCE\(used_count, 0\) < usage_limit/);
+          const coupon = current.coupons[args[0]];
+          if (!coupon || Number(coupon.usage_limit) > 0 && Number(coupon.used_count) >= Number(coupon.usage_limit)) {
+            return [{ affectedRows: 0 }];
+          }
+          coupon.used_count = Number(coupon.used_count ?? 0) + 1;
+          current.couponUses += 1;
+          return [{ affectedRows: 1 }];
+        }
         if (sql.includes("INSERT INTO order_items")) return [{ affectedRows: 1 }];
         if (sql.includes("INSERT INTO orders")) {
           const [id, user_id, subtotal, tax, shipping_charge, discount, final_amount, payment_method, , payment_id, razorpay_order_id] = args;
@@ -5840,7 +5982,7 @@ function registerTests() {
         };
         return api.request("/api/payments/razorpay/webhook", { body, headers });
       };
-      return { ...api, state, capture, cart, provider, callback, initiate, complete, webhook };
+      return { ...api, state, today, capture, cart, provider, callback, initiate, complete, webhook };
     }
 
     test("HTTP payment initiation, checkout and signature callback retain their contracts with mocks", async (t) => {
@@ -5905,6 +6047,119 @@ function registerTests() {
       const cod = await f.request("/api/checkout", { token: f.userToken, json: { ...f.cart, payment_method: "cod" } });
       assert.equal(cod.status, 200);
       assert.equal(cod.json().cod_amount, 266);
+    });
+
+    test("admin fixed coupon settings apply to the cart and one successful checkout", async (t) => {
+      const f = await paymentFixture(t);
+      const token = jwt.sign({ id: f.users[1].id, role: "admin" }, f.env.JWT_SECRET);
+      const endpoint = "/api/admin/coupons";
+      const settings = { code: " save35 ", discount_type: "fixed", discount_value: 60,
+        min_order_amount: 200, max_discount: 35, usage_limit: 1, description: "Welcome offer" };
+      for (const invalid of [
+        { discount_type: "percentage", discount_value: 101 },
+        { usage_limit: 1.5 },
+        { valid_from: "2026-03-01", valid_until: "2026-02-28" },
+        { valid_until: "2026-02-30" },
+      ]) {
+        assert.equal((await f.request(endpoint, { token, json: { ...settings, ...invalid } })).status, 400);
+      }
+
+      const created = await f.request(endpoint, { token, json: settings });
+      assert.equal(created.status, 200);
+      const { id } = created.json();
+      const apply = (subtotal) => f.request("/api/coupons/apply", { json: { code: " save35 ", subtotal } });
+      assert.match((await apply(199.99)).json().message, /minimum order of ₹200/);
+      assert.equal((await apply(200)).json().code, "SAVE35");
+      assert.equal(f.state.coupons[id].used_count, 0);
+
+      f.cart.coupon = "SAVE35";
+      f.cart.coupons = ["save35", "SAVE35"];
+      assert.equal((await f.initiate()).json().amount, 22820);
+      f.capture.amount = 22820;
+      const cod = await f.request("/api/checkout", { token: f.userToken, json: { ...f.cart, payment_method: "cod" } });
+      assert.equal(cod.status, 200);
+      assert.equal(cod.json().discount, 35);
+
+      await f.webhook("evt_coupon_taken");
+      assert.equal(await f.processPaymentEvent(), true);
+      assert.equal(f.state.events.evt_coupon_taken.status, "review");
+      assert.deepEqual([f.state.orders.length, f.state.stock, f.state.couponUses, f.state.otpUses, f.state.notifications],
+        [1, 18, 1, 0, 1]);
+      assert.match((await apply(200)).json().message, /redemption limit/);
+      assert.equal((await f.request("/coupons/validate/SAVE35")).status, 400);
+
+      const edited = await f.request(endpoint + "/" + id, { token, method: "PUT", json: { description: "Updated offer", used_count: 0 } });
+      assert.equal(edited.status, 200);
+      const coupon = (await f.request(endpoint, { token })).json().find((entry) => entry.id === id);
+      assert.deepEqual([coupon.used_count, coupon.usage_limit, coupon.min_order_amount, coupon.max_discount, coupon.description],
+        [1, 1, 200, 35, "Updated offer"]);
+    });
+
+    test("coupon start and end dates are inclusive and can be cleared", async (t) => {
+      const f = await paymentFixture(t);
+      const token = jwt.sign({ id: f.users[1].id, role: "admin" }, f.env.JWT_SECRET);
+      const endpoint = "/api/admin/coupons";
+      const created = await f.request(endpoint, { token, json: { code: "SHIP", discount_type: "free_shipping",
+        valid_from: f.today, valid_until: f.today, usage_limit: 0 } });
+      assert.equal(created.status, 200);
+      const { id } = created.json();
+      const validate = () => f.request("/coupons/validate/SHIP");
+      const update = (json) => f.request(endpoint + "/" + id, { token, method: "PUT", json });
+      assert.equal((await validate()).json().discount_value, 0);
+      assert.equal((await update({ valid_from: "9999-12-31", valid_until: null })).status, 200);
+      assert.equal((await validate()).status, 404);
+      assert.equal((await update({ valid_from: null, valid_until: "2000-01-01" })).status, 200);
+      assert.equal((await validate()).status, 404);
+      assert.equal((await update({ valid_until: null })).status, 200);
+      assert.equal((await validate()).json().valid_until, null);
+    });
+
+    test("checkout suggestions expose only admin-selected coupons the order can use", async (t) => {
+      const f = await paymentFixture(t);
+      const token = jwt.sign({ id: f.users[1].id, role: "admin" }, f.env.JWT_SECRET);
+      const endpoint = "/api/admin/coupons";
+      const offer = { code: "SUGGESTED", description: "Welcome offer", discount_type: "fixed", discount_value: 35,
+        min_order_amount: 200, max_discount: null };
+      const created = await f.request(endpoint, { token, json: { ...offer, usage_limit: 1 } });
+      assert.equal(created.status, 200);
+      const { id } = created.json();
+      const suggestions = (subtotal = 200) => f.request("/api/coupons/suggestions?subtotal=" + subtotal);
+      const update = (show_on_checkout, authToken = token) =>
+        f.request(endpoint + "/" + id, { token: authToken, method: "PUT", json: { show_on_checkout } });
+
+      assert.equal(f.state.coupons[id].show_on_checkout, 0);
+      assert.deepEqual((await suggestions()).json(), []);
+      assert.equal((await update(true, f.userToken)).status, 403);
+      assert.equal((await update("yes")).status, 400);
+      assert.equal((await update(true)).status, 200);
+      assert.equal((await suggestions(-1)).status, 400);
+      assert.deepEqual((await suggestions(199.99)).json(), []);
+
+      for (const [code, different] of [
+        ["HIDDEN", { show_on_checkout: 0 }],
+        ["PAUSED", { is_active: 0 }],
+        ["SCHEDULED", { valid_from: "9999-12-31" }],
+        ["EXPIRED", { valid_until: "2000-01-01" }],
+        ["EXHAUSTED", { used_count: 1 }],
+      ]) {
+        f.state.coupons[code] = { ...f.state.coupons[id], id: code, code, ...different };
+      }
+      const eligible = await suggestions();
+      assert.equal(eligible.status, 200);
+      assert.equal(eligible.headers.get("cache-control"), "no-store");
+      assert.deepEqual(eligible.json(), [offer]);
+
+      assert.equal((await update(false)).status, 200);
+      assert.deepEqual((await suggestions()).json(), []);
+      const applied = await f.request("/api/coupons/apply", { json: { code: offer.code, subtotal: 200 } });
+      assert.equal(applied.status, 200);
+      assert.equal(f.state.coupons[id].used_count, 0);
+
+      assert.equal((await update(true)).status, 200);
+      const order = await f.request("/api/checkout", { token: f.userToken,
+        json: { ...f.cart, coupon: offer.code, payment_method: "cod" } });
+      assert.equal(order.status, 200);
+      assert.deepEqual((await suggestions()).json(), []);
     });
 
     test("Razorpay webhook authenticates raw delivery, deduplicates, and recovers capture without the browser", async (t) => {

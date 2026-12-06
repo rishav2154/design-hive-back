@@ -1,0 +1,1 @@
+ALTER TABLE coupons ADD COLUMN show_on_checkout TINYINT(1) NOT NULL DEFAULT 0;
